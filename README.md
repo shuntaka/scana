@@ -11,7 +11,7 @@ https://shuntaka.github.io/scana/
 ## 開発
 
 ビルドは不要で、外部ライブラリも使っていません（文字のフォントだけGoogle Fontsから読み込みます）。
-`main` の内容がそのままGitHub Pagesで公開されます。
+`main` に変更が入るたびに、その内容がそのままGitHub Pagesで公開されます。反映の状況は[Actions](https://github.com/shuntaka/scana/actions)で確認できます。
 
 ```sh
 npm test                      # テスト
