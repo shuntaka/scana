@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>書類スキャナ</title>
+<meta name="description" content="書類を撮ると、端を見つけてまっすぐに直し、1つのPDFにまとめるスキャナ。写真は端末の外へ送りません。">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#17181a" media="(prefers-color-scheme: dark)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="スキャナ">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Zen+Kaku+Gothic+New:wght@500;700&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- どの画面も上から順に: ①どの書類か ②何をするか ③画像 ④直す (必要なときだけ) ⑤決める -->
+  <header id="head">
+    <nav id="strip" aria-label="セットの書類"></nav>
+    <div id="title">
+      <button data-act="earlier" class="quiet">← 前へ</button>
+      <h1 id="target-text" aria-live="polite"></h1>
+      <button data-act="later" class="quiet">後へ →</button>
+    </div>
+  </header>
+  <p id="unsaved" hidden>この環境では保存できません。ページを閉じるとセットが消えます。</p>
+
+  <main id="stage">
+    <section id="camera-stage">
+      <svg id="art" viewBox="0 0 320 300" role="img" aria-label="斜めに置かれた書類の四隅を合わせている図">
+        <path d="M72 62 246 38l42 196-226 30z" fill="#0003" transform="translate(9 12)"/>
+        <path d="M72 62 246 38l42 196-226 30z" fill="#fff"/>
+        <path d="M62 264 288 234l-3-14-222 29z" fill="#d9dadd"/>
+        <g fill="none" stroke="#17181a" stroke-linecap="round">
+          <path d="m98 90 74-10" stroke-width="9"/>
+          <path d="m97 118 134-18M96 136l138-18M95 154l143-19M94 172l90-12" stroke="#a9abb0" stroke-width="4"/>
+          <path d="m93 200 158-21m-159 40 163-22" stroke="#d9dadd" stroke-width="3"/>
+        </g>
+        <circle cx="240" cy="205" r="15" fill="none" stroke="#e2452f" stroke-width="3"/>
+        <path d="m233 201 14-2m-12 7 11-1m-10 7 13-2m-7-13 1 14" stroke="#e2452f" stroke-width="2.5" stroke-linecap="round"/>
+        <g fill="none" stroke="#17181a" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="m58 92 2-42 40-6M218 28l40-5 9 41M300 206l9 42-41 6M94 275l-44 5 1-42"/>
+        </g>
+      </svg>
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="view" aria-label="カメラの映像" hidden></canvas>
+      <svg id="live" hidden><polygon/></svg>
+      <div id="flash"></div>
+    </section>
+    <section id="image-stage" hidden><img id="shown" alt=""></section>
+    <div id="notice" role="status" hidden></div>
+  </main>
+
+  <div id="panel">
+    <div id="modes" role="group" aria-label="色" hidden>
+      <button data-mode="clean">くっきり</button><button data-mode="photo">撮ったまま</button><button data-mode="mono">白黒</button>
+    </div>
+    <div class="tools" id="camera-tools">
+      <label><input id="pick" type="file" accept="image/*"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4"/></svg>写真を選ぶ</label>
+      <label id="side-native"><input id="native2" type="file" accept="image/*" capture="environment"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4l2-3h4l2 3h4v12H4zM12 10a3 3 0 1 0 .01 0"/></svg>標準カメラ</label>
+      <button id="retry-live" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M12 3a9 9 0 1 0 .01 0"/></svg>自動撮影を使う</button>
+      <button id="torch" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3 6 13h5l-1 8 8-11h-6z"/></svg><span></span></button>
+      <button id="auto" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 7v5l3 2M12 3a9 9 0 1 0 .01 0"/></svg><span></span></button>
+    </div>
+    <div class="tools" id="image-tools" hidden>
+      <button id="color" aria-expanded="false" aria-controls="modes"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18zM12 3a9 9 0 0 1 0 18"/></svg><span></span></button>
+      <button data-act="adjust"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>四隅</button>
+      <button data-act="rotate"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12a7 7 0 1 1-2.5-5.4M17 2.5V7h-4.5"/></svg>回転</button>
+      <button id="fingers" hidden><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 21v-9a3 3 0 0 1 6 0v9M4 4l16 16"/></svg><span></span></button>
+    </div>
+    <div class="decide" data-for="camera">
+      <button id="cancel-retake" hidden>やめる</button>
+      <button id="finish">セットを確定<small></small></button>
+      <button id="start" class="solid">撮影を始める</button>
+      <label id="shoot-native" class="shutter"><input id="native" type="file" accept="image/*" capture="environment" aria-label="書類を撮影する"></label>
+      <button id="shoot-live" class="shutter" aria-label="今すぐ撮影する" hidden><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="47" pathLength="1"/></svg></button>
+    </div>
+    <div class="decide" data-for="review" hidden>
+      <button data-act="retake">撮り直す</button>
+      <button data-act="confirm" class="solid">確定</button>
+      <button data-act="confirm-next" class="solid">確定して次へ</button>
+    </div>
+    <div class="decide" data-for="page" hidden>
+      <button data-act="delete" class="danger">削除</button>
+      <button data-act="retake">撮り直す</button>
+      <button data-act="close" class="solid"></button>
+    </div>
+  </div>
+</div>
+
+<dialog id="editor" class="full" aria-label="四隅を直す">
+  <h1 id="edit-hint"></h1>
+  <div id="edit-area"><img id="edit-image" alt="撮影した元の写真"><svg id="edit-shape"><polygon/></svg><div id="loupe" hidden></div></div>
+  <div class="tools"><button id="edit-full"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16v16H4z"/></svg>写真全体にする</button></div>
+  <div class="decide"><button id="edit-cancel">やめる</button><button id="edit-apply" class="solid">この範囲で補正</button></div>
+</dialog>
+
+<dialog id="result" class="full" aria-label="PDFを保存">
+  <h1 id="result-title"></h1>
+  <div class="body">
+    <div id="result-pages"></div>
+    <label class="field">ファイル名<input id="filename" type="text" autocomplete="off" enterkeyhint="done"></label>
+    <fieldset><legend>用紙</legend>
+      <label><input type="radio" name="paper" id="paper-a4" value="a4" checked>A4に収める</label>
+      <label><input type="radio" name="paper" id="paper-image" value="image">書類の形</label>
+    </fieldset>
+    <button id="save-again" class="quiet" hidden>もう一度保存する</button>
+    <button id="discard" class="quiet">保存せずにセットを空にする</button>
+  </div>
+  <p id="save-status" role="status"></p>
+  <div class="decide"><button id="result-back">セットに戻る</button><button id="save" class="solid">PDFを保存・共有</button><button id="new-set" class="solid" hidden>次のセットを始める</button></div>
+</dialog>
+
+<dialog id="ask"><h2></h2><p></p><div></div></dialog>
+<div id="busy" hidden role="status"><span></span></div>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
