@@ -142,13 +142,16 @@ function sharpen(px, w, h, amount) {
   }
 }
 
-// 線の濃さ (0〜1) の扱い: 近くでいちばん濃い線を GOAL まで引き上げ、FAINT 以下は消し、FULL 以上は真っ黒にする
-const FAINT = .02, FULL = .72, GOAL = .8;
+// 線の濃さ (0〜1) の扱い: 近くでいちばん濃い線を GOAL まで引き上げ、FULL 以上は真っ黒にする
+const FULL = .72, GOAL = .8;
+// 裏写りは、そのページの本物の文字の半分ほどの濃さしかない。文字とみなさなかった線は、この割合まで薄くする
+const GHOST = .35;
 
 /**
  * 細い線 (文字や罫線) だけを濃くする。
  * 小さな文字はぼけて紙の色と混ざり、線が灰色になったり途切れたりして見える。そこで、線を埋めた「地」を
  * 色ごとに見積もり、地との差を、その近くでいちばん濃い線が十分な濃さになるまで広げる。
+ * 裏のページの文字が透けた薄い線は、濃くせず逆に薄くする。
  * 広い塗りは地に含まれるので変わらない。色つきの文字は、濃くすると濁るのでほとんど変えない。
  */
 function inkStrokes(px, w, h) {
@@ -168,29 +171,42 @@ function inkStrokes(px, w, h) {
   // 近くでいちばん濃い線の濃さ (0〜1) を色ごとに
   const near = Math.max(1, Math.round(long * .006 / b));
   const depth = low.map((v, c) => spread(v.map((p, k) => (ground[c][k] - p) / 255), cols, rows, near, 1));
-  const gain = new Float32Array(N);
+  // そのページの文字の濃さ: 線がある場所のうち、濃いほうから 1 割の所
+  const peaks = [];
+  for (let k = 0; k < N; k += 7) {
+    const own = (ground[1][k] - low[1][k]) / 255;
+    if (own > .12 && own > depth[1][k] * .8) peaks.push(own);
+  }
+  const strong = peaks.sort((a, b) => b - a)[peaks.length / 10 | 0] ?? 0, line = clamp(strong / 2, .16, .36);
+  const gain = new Float32Array(N), keep = new Float32Array(N).fill(1); // keep: 濃くしない線を残す割合
   for (let k = 0; k < N; k++) {
     const base = [ground[0][k], ground[1][k], ground[2][k]];
     // 紙のざらつきや裏写りのような薄いもの、色つきの文字、写真の中は強めない
     const d = [depth[0][k], depth[1][k], depth[2][k]], top = Math.max(...d);
-    const sure = smooth(.14, .26, top) * smooth(.65, .85, Math.min(...d) / top) * smooth(110, 180, Math.max(...base)) * smooth(90, 160, Math.min(...base));
+    const plain = smooth(.65, .85, Math.min(...d) / top) * smooth(110, 180, Math.max(...base)) * smooth(90, 160, Math.min(...base));
+    const sure = plain * smooth(line * .8, line * 1.25, top);
+    keep[k] = 1 - (1 - GHOST) * plain * (1 - smooth(line * .6, line, top));
     gain[k] = sure && sure * clamp(GOAL / top, 1, 2.5);
   }
-  const g = new Float32Array(4), maps = [...ground, gain];
+  const g = new Float32Array(5), maps = [...ground, gain, keep];
   for (let y = 0; y < h; y++) {
     const gy = clamp((y + .5) / b - .5, 0, rows - 1), r0 = gy | 0, fy = gy - r0, a = r0 * cols, d = Math.min(rows - 1, r0 + 1) * cols;
     for (let x = 0, i = y * w * 4; x < w; x++, i += 4) {
       const k = (x / b | 0);
-      if (!gain[a + k] && !gain[d + k]) continue;
+      if (!gain[a + k] && !gain[d + k] && keep[a + k] === 1 && keep[d + k] === 1) continue;
       const gx = clamp((x + .5) / b - .5, 0, cols - 1), c0 = gx | 0, fx = gx - c0, c1 = Math.min(cols - 1, c0 + 1);
-      for (let m = 0; m < 4; m++) {
+      for (let m = 0; m < 5; m++) {
         const v = maps[m];
         g[m] = (v[a + c0] * (1 - fx) + v[a + c1] * fx) * (1 - fy) + (v[d + c0] * (1 - fx) + v[d + c1] * fx) * fy;
       }
       const s = Math.max(g[0] - px[i], g[1] - px[i + 1], g[2] - px[i + 2]) / 255;
-      if (!(s > .02) || !g[3]) continue;
+      if (!(s > .01)) continue;
       const sure = Math.min(1, g[3]);
-      const t = smooth(FAINT, FULL, s * Math.max(1, g[3])), f = 1 + (Math.max(t / s, .9) - 1) * sure;
+      const boost = Math.max(1, g[3]);
+      // 濃い文字のすぐ隣にある薄い線は裏写り。文字そのものが薄い所では、線を細らせないよう残す
+      const strict = smooth(1.4, 1.1, boost);
+      const t = smooth(.02 + .15 * strict, FULL, s * boost), least = .9 + (GHOST - .9) * strict;
+      const f = g[4] + (Math.max(t / s, least) - g[4]) * sure;
       for (let c = 0; c < 3; c++) px[i + c] = g[c] - (g[c] - px[i + c]) * f;
     }
   }
