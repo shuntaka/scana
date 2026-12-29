@@ -14,3 +14,27 @@ test('色のついた写真は白く飛ばない', () => {
   const [r, , b] = at(out, 200, 190); assert.ok(r < 90 && b < 190 && b > r + 50, String(at(out, 200, 190)));
 });
 test('「撮ったまま」は変えない', () => { const p = paint(() => [100, 120, 90]); assert.deepEqual(at(enhance(p, W, H, 'photo'), 9, 9), [100, 120, 90]); });
+/** 白い紙に、ぼけて薄くなった細い縦線を 12px おきに引く。 */
+const lines = (ink, paper = [240, 236, 228]) => paint((x, y) => {
+  const t = y % 20 < 14 ? [.15, .55, .15][(x % 12) - 4] ?? 0 : 0;
+  return paper.map((p, c) => p + (ink[c] - p) * t);
+});
+test('ぼけて灰色になった細い文字は、黒くなり、隣とはくっつかない', () => {
+  const out = enhance(lines([25, 25, 28]), W, H, 'clean');
+  assert.ok(Math.max(...at(out, 197, 206)) < 70, String(at(out, 197, 206)));
+  assert.ok(Math.min(...at(out, 203, 206)) > 238, String(at(out, 203, 206)));
+});
+test('細い色つき文字は、黒くならず色が残る', () => {
+  const [r, , b] = at(enhance(lines([200, 30, 30]), W, H, 'clean'), 197, 206);
+  assert.ok(r > 190 && r > b + 60, `${r} ${b}`);
+});
+test('紙のざらつきは文字とみなさない', () => {
+  const out = enhance(paint((x, y) => { const n = (x * 7919 + y * 104729) % 17 - 8; return [225 + n, 222 + n, 215 + n]; }), W, H, 'clean');
+  let low = 255; for (let i = 0; i < out.length; i += 4) low = Math.min(low, out[i]);
+  assert.ok(low > 200, String(low));
+});
+test('黒い塗りの見出しは、影と間違えて白くしない', () => {
+  // 照明の照り返しで、中央が少し明るい黒い帯
+  const out = enhance(paint((x, y) => x > 40 && x < 300 && y > 60 && y < 200 ? Array(3).fill(70 + 25 * Math.exp(-(((x - 170) / 60) ** 2))) : [240, 236, 228]), W, H, 'clean');
+  assert.ok(Math.max(...at(out, 170, 130)) < 120, String(at(out, 170, 130)));
+});
