@@ -2,7 +2,9 @@
 import { detectDocument, signature } from './detect.js';
 import { enhance } from './enhance.js';
 import { fillWithPaper, fillWithWhite, findFingers } from './fingers.js';
-import { DEFAULT_QUAD, outputSize, warp } from './geometry.js';
+import { bendFrom, columnsFor } from './flatten.js';
+import { DEFAULT_QUAD, outputSize, turnQuad, warp, withMargin } from './geometry.js';
+import { INPUT, MARGIN, load, unwarpGrid } from './unwarp.js';
 
 const MAX_SIDE = 4096, MAX_PIXELS = 12.6e6; // iPhone の canvas 上限 (約 1670 万画素) より小さく保つ
 
@@ -34,24 +36,47 @@ function detectIn(source, width, height, side) {
   return found && { ...found, sign: signature(data, w, h, found.quad) };
 }
 
-async function render(source, quad, turns, mode, wipe) {
+/** AI に見せて、turns の向きで見た書類の反りを調べる。平らなら { flat: true }、調べられなければ null。 */
+async function findBend(data, width, height, corners, turns) {
+  const px = turnQuad(corners, turns);
+  // 2 倍の大きさで切り出してから縮め、細かい文字のちらつきを抑える
+  const w = INPUT.width * 2, h = INPUT.height * 2;
+  try {
+    const view = warp(data, width, height, px, w, h, withMargin(MARGIN, w));
+    const bend = bendFrom(await unwarpGrid(view, w, h), px, width, height, MARGIN);
+    return bend ? { ...bend, turns } : { flat: true };
+  } catch (e) { console.warn(e); return null; }
+}
+
+/** bend: 前に調べた反り。四隅が変わっていなければ使い回す。 */
+async function render(source, { quad, turns = 0, mode, wipe = true, flatten = true, bend = null }) {
   const { data, width, height } = pixels(source);
-  const px = quad.map(p => ({ x: p.x * width, y: p.y * height }));
+  const corners = quad.map(p => ({ x: p.x * width, y: p.y * height }));
+  if (flatten) bend ??= await findBend(data, width, height, corners, turns);
+  // 反りを見つけた向きのまま平らにし、残りの回転は最後に行う
+  const bent = flatten && bend && !bend.flat, facing = bent ? bend.turns : turns, px = turnQuad(corners, facing);
   const size = outputSize(px, width, height);
+  let columns;
+  if (bent) {
+    size.width = Math.max(1, Math.round(size.width * bend.stretch));
+    columns = columnsFor(bend, size.width);
+  }
   const flat = new OffscreenCanvas(size.width, size.height);
-  const page = warp(data, width, height, px, size.width, size.height);
+  const page = warp(data, width, height, px, size.width, size.height, columns);
   const fingers = findFingers(page, size.width, size.height);
   if (fingers && wipe) fillWithPaper(page, size.width, size.height, fingers);
   enhance(page, size.width, size.height, mode);
   if (fingers && wipe && mode !== 'photo') fillWithWhite(page, size.width, size.height, fingers);
   flat.getContext('2d').putImageData(new ImageData(page, size.width, size.height), 0, 0);
-  const upright = turns ? canvasFrom(flat, size.width, size.height, turns) : flat;
+  const spin = (turns - facing + 4) % 4, upright = spin ? canvasFrom(flat, size.width, size.height, spin) : flat;
   const k = Math.min(1, 320 / Math.max(upright.width, upright.height));
   const small = canvasFrom(upright, Math.max(1, Math.round(upright.width * k)), Math.max(1, Math.round(upright.height * k)));
-  return { corrected: await jpeg(upright, .86), thumb: await jpeg(small, .8), fingers: fingers?.count ?? 0 };
+  return { corrected: await jpeg(upright, .86), thumb: await jpeg(small, .8), fingers: fingers?.count ?? 0, bend };
 }
 
 export const jobs = {
+  /** 反りを直す AI を先に読み込んでおく。 */
+  async prepare() { await load(); },
   live({ bitmap }) {
     try { return detectIn(bitmap, bitmap.width, bitmap.height, 320); } finally { bitmap.close(); }
   },
@@ -62,7 +87,7 @@ export const jobs = {
     const quad = found?.quad ?? hint ?? DEFAULT_QUAD;
     // 保存し直すことで、写真に含まれる位置情報なども取り除かれる
     const original = await jpeg(source, .92);
-    return { original, quad, turns: 0, detected: !!(found || hint), ...await render(source, quad, 0, mode, true) };
+    return { original, quad, turns: 0, detected: !!(found || hint), ...await render(source, { quad, mode }) };
   },
-  async rerender({ blob, quad, turns, mode, wipe }) { return render(await decode(blob), quad, turns, mode, wipe); },
+  async rerender({ blob, ...look }) { return render(await decode(blob), look); },
 };

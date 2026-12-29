@@ -75,26 +75,34 @@ function showThumb(img, key) { thumbURL(key).then(u => { img.src = u; }, () => {
 // ---- 撮影と補正 ----
 
 function ingest(blob, hint = null) {
-  return working('歪みを補正しています', async () => {
+  return working('歪みと反りを補正しています', async () => {
     const r = await process('ingest', { blob, hint, mode: prefs.mode });
     const add = [store(r.original), store(r.corrected), store(r.thumb)];
     notice = r.detected ? '' : '書類の端を見つけられませんでした。「四隅」で合わせてください。';
     change(() => flow.setDraft({
       id: crypto.randomUUID(), original: add[0][0], corrected: add[1][0], thumb: add[2][0], quad: r.quad, turns: 0, mode: prefs.mode,
-      wipe: true, fingers: r.fingers,
+      wipe: true, fingers: r.fingers, flatten: true, bend: r.bend,
     }), add);
   });
 }
 
 function rework(page, changes) {
-  const { quad, turns, mode, wipe = true } = { ...page, ...changes };
+  // 反りを直す機能がなかったころのページは、頼まれるまで元の形のままにする
+  const { quad, turns, mode, wipe = true, flatten = false } = { ...page, ...changes };
+  // 四隅を直したら反りも調べ直す。反りのなかったページは、向きを変えると見つかることがある (横向きに撮った本)
+  const again = 'quad' in changes || ('turns' in changes && page.bend?.flat);
   return working('補正し直しています', async () => {
-    const r = await process('rerender', { blob: await loadFile(page.original), quad, turns, mode, wipe });
+    const r = await process('rerender', { blob: await loadFile(page.original), quad, turns, mode, wipe, flatten, bend: again ? null : page.bend });
     const add = [store(r.corrected), store(r.thumb)];
-    notice = '';
-    change(() => flow.update(page.id, { quad, turns, mode, wipe, fingers: r.fingers, corrected: add[0][0], thumb: add[1][0] }), add);
+    notice = !changes.flatten || (r.bend && !r.bend.flat) ? ''
+      : r.bend ? '反りは見つかりませんでした。' : '反りを調べられませんでした。通信できる場所でもう一度お試しください。';
+    change(() => flow.update(page.id, { quad, turns, mode, wipe, flatten, bend: r.bend, fingers: r.fingers, corrected: add[0][0], thumb: add[1][0] }), add);
   });
 }
+
+const isFlattened = page => !!page.flatten && !!page.bend && !page.bend.flat;
+/** 反りを直す AI (初回だけ約12MB) を、撮っている間に読み込んでおく。失敗しても、補正のときにもう一度試す。 */
+const prepare = () => { process('prepare', {}).catch(e => console.warn(e)); };
 
 for (const input of [$('native'), $('native2'), $('pick')]) {
   input.onchange = () => {
@@ -114,6 +122,7 @@ function shoot() {
 $('shoot-live').onclick = shoot;
 
 $('start').onclick = $('retry-live').onclick = async () => {
+  prepare();
   try {
     await camera.start();
     source = 'live'; notice = '';
@@ -264,6 +273,10 @@ $('fingers').onclick = () => {
   const page = flow.viewedPage ?? flow.draft;
   if (page && !busy) rework(page, { wipe: page.wipe === false });
 };
+$('bend').onclick = () => {
+  const page = flow.viewedPage ?? flow.draft;
+  if (page && !busy) rework(page, { flatten: !isFlattened(page) });
+};
 $('cancel-retake').onclick = () => change(() => flow.cancelRetake());
 function reset() {
   change(() => { flow.pages = []; flow.anchor = null; flow.viewing = null; flow.abandonDraft(); });
@@ -375,6 +388,8 @@ function render() {
   $('color').setAttribute('aria-expanded', colors);
   $('fingers').hidden = !current?.fingers;
   $('fingers').lastElementChild.textContent = current?.wipe === false ? '指を消す' : '指を戻す';
+  $('bend').hidden = !current || !!current.bend?.flat;
+  $('bend').lastElementChild.textContent = current && isFlattened(current) ? '反りを戻す' : '反りを直す';
   // ⑤ 決める
   for (const c of document.querySelectorAll('[data-for]')) c.hidden = c.dataset.for !== stage;
   $('start').hidden = source !== 'off';
