@@ -46,24 +46,32 @@ function solve3(a, b, c, d) {
 }
 
 /**
+ * 四隅が空間に置かれた平行四辺形だとして、書類から見たカメラの位置を求める。
+ * 書類の左上が原点、高さが 1。{ aspect: 幅, x, y: カメラの真下の点, z: 書類からの距離 }
+ */
+export function pose(px, width, height) {
+  const f = FOCAL_PER_DIAGONAL * Math.hypot(width, height);
+  const [m1, m2, m3, m4] = px.map(p => [(p.x - width / 2) / f, (p.y - height / 2) / f, 1]);
+  const neg = v => v.map(n => -n);
+  const depth = solve3(neg(m2), m3, neg(m4), neg(m1));
+  if (!depth?.every(d => d > 0.1 && d < 10)) return null;
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  const side = (m, d) => m.map((n, i) => n * d - m1[i]);
+  const ex = side(m2, depth[0]), ey = side(m4, depth[2]);
+  const w = Math.hypot(...ex), h = Math.hypot(...ey);
+  const n = [ex[1] * ey[2] - ex[2] * ey[1], ex[2] * ey[0] - ex[0] * ey[2], ex[0] * ey[1] - ex[1] * ey[0]];
+  return { aspect: w / h, x: -dot(m1, ex) / w / h, y: -dot(m1, ey) / h / h, z: Math.abs(dot(m1, n)) / Math.hypot(...n) / h };
+}
+
+/**
  * 書類の本当の縦横比 (幅 ÷ 高さ) を、斜めから撮った四隅から推定する。
  * 辺の長さだけで決めると、傾けて撮ったときに縦か横へつぶれるため、
  * カメラの画角を使って「空間に置かれた平行四辺形」として復元する。
  */
 export function trueAspect(px, width, height) {
   const side = (dist(px[0], px[1]) + dist(px[3], px[2])) / (dist(px[0], px[3]) + dist(px[1], px[2]));
-  const f = FOCAL_PER_DIAGONAL * Math.hypot(width, height);
-  const [m1, m2, m3, m4] = px.map(p => [(p.x - width / 2) / f, (p.y - height / 2) / f, 1]);
-  const neg = v => v.map(n => -n);
-  const depth = solve3(neg(m2), m3, neg(m4), neg(m1));
-  let aspect = side;
-  if (depth && depth.every(d => d > 0.1 && d < 10)) {
-    const at = (m, d) => m.map(n => n * d);
-    const len = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
-    const p2 = at(m2, depth[0]), p4 = at(m4, depth[2]);
-    const est = len(m1, p2) / len(m1, p4);
-    if (est / side > 0.5 && est / side < 2) aspect = est;
-  }
+  const est = pose(px, width, height)?.aspect;
+  const aspect = est / side > 0.5 && est / side < 2 ? est : side;
   // A4/B5 などの √2 比にごく近いものは、ぴったり揃える
   for (const paper of [ROOT2, 1 / ROOT2]) if (Math.abs(aspect / paper - 1) < 0.03) return paper;
   return aspect;
@@ -89,15 +97,27 @@ export function unitToQuad([p0, p1, p2, p3]) {
           p1.y - p0.y + g * p1.y, p3.y - p0.y + h * p3.y, p0.y, g, h];
 }
 
-/** RGBA の src から四隅の内側を切り出し、outW×outH の長方形に引き伸ばす。 */
-export function warp(src, sw, sh, quadPx, outW, outH) {
-  const [a, b, c, d, e, f, g, h] = unitToQuad(quadPx);
+/** 画像を時計回りに turns 回まわしたとき、左上から順になるように四隅を並べ替える。 */
+export const turnQuad = (q, turns) => q.map((_, i) => q[(i - turns % 4 + 4) % 4]);
+
+/** 四隅の外側へ、幅・高さの m 倍ずつ余白を広げて切り出すときの columns。 */
+export function withMargin(m, outW) {
+  return { u: Float32Array.from({ length: outW }, (_, x) => (x + .5) / outW * (1 + 2 * m) - m),
+    v: new Float32Array(outW).fill(-m), dv: new Float32Array(outW).fill(1 + 2 * m) };
+}
+
+/**
+ * RGBA の src から四隅の内側を切り出し、outW×outH の長方形に引き伸ばす。
+ * columns があれば、出力の x 列・高さ t (0〜1) には、四隅を単位正方形とみた (u[x], v[x] + dv[x] * t) を写す。
+ */
+export function warp(src, sw, sh, quadPx, outW, outH, columns = withMargin(0, outW)) {
+  const [a, b, c, d, e, f, g, h] = unitToQuad(quadPx), { u: us, v: vs, dv } = columns;
   const out = new Uint8ClampedArray(outW * outH * 4);
   let o = 0;
   for (let y = 0; y < outH; y++) {
-    const v = (y + .5) / outH;
+    const t = (y + .5) / outH;
     for (let x = 0; x < outW; x++, o += 4) {
-      const u = (x + .5) / outW;
+      const u = us[x], v = vs[x] + dv[x] * t;
       const z = g * u + h * v + 1;
       let X = (a * u + b * v + c) / z - .5, Y = (d * u + e * v + f) / z - .5;
       X = X < 0 ? 0 : X > sw - 1.001 ? sw - 1.001 : X;
