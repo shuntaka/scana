@@ -38,3 +38,13 @@ test('黒い塗りの見出しは、影と間違えて白くしない', () => {
   const out = enhance(paint((x, y) => x > 40 && x < 300 && y > 60 && y < 200 ? Array(3).fill(70 + 25 * Math.exp(-(((x - 170) / 60) ** 2))) : [240, 236, 228]), W, H, 'clean');
   assert.ok(Math.max(...at(out, 170, 130)) < 120, String(at(out, 170, 130)));
 });
+test('裏のページが透けた薄い文字は濃くせず、同じページのかすれた文字は濃くする', () => {
+  const out = enhance(paint((x, y) => {
+    // 上から順に、濃い文字・かすれた文字・裏写り
+    const depth = y < 190 ? .8 : y < 370 ? .5 : .24, t = y % 20 < 14 && x % 24 >= 4 && x % 24 < 7 ? depth : 0;
+    return [240, 236, 228].map(p => p * (1 - t));
+  }), W, H, 'clean');
+  const [strong, faded, ghost] = [106, 286, 466].map(y => at(out, 197, y)[1]);
+  assert.ok(strong < 20 && faded < 60, `${strong} ${faded}`);
+  assert.ok(ghost > 225, String(ghost));
+});

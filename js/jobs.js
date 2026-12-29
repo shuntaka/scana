@@ -36,25 +36,27 @@ function detectIn(source, width, height, side) {
   return found && { ...found, sign: signature(data, w, h, found.quad) };
 }
 
-/** AI に見せて、turns の向きで見た書類の反りを調べる。平らなら { flat: true }、調べられなければ null。 */
-async function findBend(data, width, height, corners, turns) {
+/** AI に見せて、turns の向きで見た書類の反りを調べる。平らなら { flat: true }、調べられなければ null。options は bendFrom へ渡す。 */
+async function findBend(data, width, height, corners, turns, options) {
   const px = turnQuad(corners, turns);
   // 2 倍の大きさで切り出してから縮め、細かい文字のちらつきを抑える
   const w = INPUT.width * 2, h = INPUT.height * 2;
   try {
     const view = warp(data, width, height, px, w, h, withMargin(MARGIN, w));
-    const bend = bendFrom(await unwarpGrid(view, w, h), px, width, height, MARGIN);
+    const bend = bendFrom(await unwarpGrid(view, w, h), px, width, height, MARGIN, options);
     return bend ? { ...bend, turns } : { flat: true };
   } catch (e) { console.warn(e); return null; }
 }
 
 /** bend: 前に調べた反り。四隅が変わっていなければ使い回す。 */
-async function render(source, { quad, turns = 0, mode, wipe = true, flatten = true, bend = null }) {
+async function render(source, { quad, turns = 0, mode, wipe = true, flatten = true, bend = null, force = false, fixed = false }) {
   const { data, width, height } = pixels(source);
   const corners = quad.map(p => ({ x: p.x * width, y: p.y * height }));
-  if (flatten) bend ??= await findBend(data, width, height, corners, turns);
+  if (flatten) bend ??= await findBend(data, width, height, corners, turns, { force, fixed });
   // 反りを見つけた向きのまま平らにし、残りの回転は最後に行う
-  const bent = flatten && bend && !bend.flat, facing = bent ? bend.turns : turns, px = turnQuad(corners, facing);
+  const bent = flatten && bend && !bend.flat, facing = bent ? bend.turns : turns, px = bent && bend.corners
+    ? bend.corners.map(p => ({ x: p.x * width, y: p.y * height })) // AI が見つけ直した紙の四隅
+    : turnQuad(corners, facing);
   const size = outputSize(px, width, height);
   let columns;
   if (bent) {

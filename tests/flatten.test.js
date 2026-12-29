@@ -57,6 +57,20 @@ for (const [name, height] of [
     assert.ok(Math.abs(got[1] - (mid[1] - v[m]) / dv[m]) < .006, `縦 ${s},${t}: ${got[1]}`);
   }
 });
+test('四隅が紙より外側にずれていても、紙を見つけ直して平らにする', () => {
+  const sheet = shoot(x => .14 * (1 - Math.exp(-x / .1)) * (1 - .7 * x)), [a, b, c, d] = sheet.px;
+  // 上の辺だけ、奥にある別のページの端を拾った
+  const px = [{ x: a.x + 120, y: a.y - 800 }, { x: b.x + 180, y: b.y - 400 }, c, d];
+  const found = bendFrom(gridOf({ place: sheet.place, px }), px, W, H, MARGIN);
+  assert.ok(found?.corners);
+  assert.ok(!bendFrom(gridOf({ place: sheet.place, px }), px, W, H, MARGIN, { force: true, fixed: true })?.corners);
+  found.corners.forEach((p, i) => assert.ok(Math.hypot(p.x * W - sheet.px[i].x, p.y * H - sheet.px[i].y) < 200, `${i}`));
+});
+test('頼まれたときは、わずかな反りも直す', () => {
+  const sheet = shoot(x => .008 * Math.sin(Math.PI * x / ASPECT)), grid = gridOf(sheet);
+  assert.equal(bendFrom(grid, sheet.px, W, H, MARGIN), null);
+  assert.ok(bendFrom(grid, sheet.px, W, H, MARGIN, { force: true }));
+});
 test('平らな紙は、AI の答えが少し波打っていても変えない', () => {
   assert.equal(bend(shoot(() => 0), .003), null);
 });
