@@ -78,7 +78,8 @@ function ingest(blob, hint = null) {
   return working('歪みと反りを補正しています', async () => {
     const r = await process('ingest', { blob, hint, mode: prefs.mode });
     const add = [store(r.original), store(r.corrected), store(r.thumb)];
-    notice = r.detected ? '' : '書類の端を見つけられませんでした。「四隅」で合わせてください。';
+    notice = !r.detected ? '書類の端を見つけられませんでした。「四隅」で合わせてください。'
+      : r.bend ? '' : '反りを調べられませんでした。通信できる場所で「反りを直す」を押してください。';
     change(() => flow.setDraft({
       id: crypto.randomUUID(), original: add[0][0], corrected: add[1][0], thumb: add[2][0], quad: r.quad, turns: 0, mode: prefs.mode,
       wipe: true, fingers: r.fingers, flatten: true, bend: r.bend,
@@ -90,13 +91,16 @@ function rework(page, changes) {
   // 反りを直す機能がなかったころのページは、頼まれるまで元の形のままにする
   const { quad, turns, mode, wipe = true, flatten = false } = { ...page, ...changes };
   // 四隅を直したら反りも調べ直す。反りのなかったページは、向きを変えると見つかることがある (横向きに撮った本)
-  const again = 'quad' in changes || ('turns' in changes && page.bend?.flat);
+  // 平らとみなしたページで「反りを直す」を押されたら、わずかな反りも直す
+  const force = !!changes.flatten && !!page.bend?.flat;
+  const fixed = 'quad' in changes || !!page.fixed; // 人が合わせた四隅は、AI に動かさせない
+  const again = force || 'quad' in changes || ('turns' in changes && page.bend?.flat);
   return working('補正し直しています', async () => {
-    const r = await process('rerender', { blob: await loadFile(page.original), quad, turns, mode, wipe, flatten, bend: again ? null : page.bend });
+    const r = await process('rerender', { blob: await loadFile(page.original), quad, turns, mode, wipe, flatten, bend: again ? null : page.bend, force, fixed });
     const add = [store(r.corrected), store(r.thumb)];
     notice = !changes.flatten || (r.bend && !r.bend.flat) ? ''
       : r.bend ? '反りは見つかりませんでした。' : '反りを調べられませんでした。通信できる場所でもう一度お試しください。';
-    change(() => flow.update(page.id, { quad, turns, mode, wipe, flatten, bend: r.bend, fingers: r.fingers, corrected: add[0][0], thumb: add[1][0] }), add);
+    change(() => flow.update(page.id, { quad, fixed, turns, mode, wipe, flatten, bend: r.bend, fingers: r.fingers, corrected: add[0][0], thumb: add[1][0] }), add);
   });
 }
 
@@ -388,7 +392,7 @@ function render() {
   $('color').setAttribute('aria-expanded', colors);
   $('fingers').hidden = !current?.fingers;
   $('fingers').lastElementChild.textContent = current?.wipe === false ? '指を消す' : '指を戻す';
-  $('bend').hidden = !current || !!current.bend?.flat;
+  $('bend').hidden = !current;
   $('bend').lastElementChild.textContent = current && isFlattened(current) ? '反りを戻す' : '反りを直す';
   // ⑤ 決める
   for (const c of document.querySelectorAll('[data-for]')) c.hidden = c.dataset.for !== stage;

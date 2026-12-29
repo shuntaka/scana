@@ -10,12 +10,13 @@
 // だけずれて写る。ζ(X) と、面だけでは表せない小さなずれ e(X) を滑らかな曲線として
 //     Y - ζ(X)·(Y - cy) - e(X) = (平らな紙の上での高さ) + 定数
 // を最小二乗で解く。未知数について一次式なので一度で解け、外れた点は重みを下げて解き直す。
-import { clamp, pose } from './geometry.js';
+import { clamp, isValidQuad, pose, unitToQuad } from './geometry.js';
 
 const KNOTS = 14, N = KNOTS + 3;       // 曲線は 3 次スプライン
 const SIGMA = .024;                    // 格子点の誤差 (隣どうしは似た誤差なので大きめ)
 const BEND = .03, DRIFT = .002, DRIFT_SIZE = .003, HEIGHT = .3; // ζ の曲がり、e の曲がり、e、ζ のふつうの大きさ
-const MIN_BEND = .006;                 // 横線のたわみが高さのこの割合に満たなければ、平らとみなす (A4 で約 2mm)
+const MIN_BEND = .0045;                // 横線のたわみが高さのこの割合に満たなければ、平らとみなす (A4 で約 1.3mm)
+const DOUBT = .007;                    // 食い違いがこれ以上なら、四隅が紙とずれていないか疑う
 const MAX_MISFIT = .012;               // 面と AI の答えがこれ以上食い違うなら、本の反りではないとみなす
 
 /** スプラインの、x にかかる 4 つの係数。 */
@@ -40,12 +41,59 @@ function solve(A, b, n) {
 
 const median = v => { const s = [...v].sort((a, b) => a - b); return s[s.length >> 1]; };
 
+const project = ([a, b, c, d, e, f, g, h], u, v) => { const z = g * u + h * v + 1; return { x: (a * u + b * v + c) / z, y: (d * u + e * v + f) / z }; };
+function unproject([a, b, c, d, e, f, g, h], { x, y }) {
+  const A = a - g * x, B = b - h * x, C = x - c, D = d - g * y, E = e - h * y, F = y - f, det = A * E - B * D;
+  return { x: (C * E - B * F) / det, y: (A * F - C * D) / det };
+}
+
+/**
+ * AI が紙だとみた範囲の四隅 (写真の px)。
+ * 平らな紙の格子を写真の点へ写す射影変換を最小二乗で求め、その端を取る。
+ */
+function paperCorners(cols, rows, spots) {
+  // 数値を安定させるため、おおよそ 0〜1 の大きさで解く
+  const size = Math.max(...spots.map(p => Math.max(Math.abs(p.x), Math.abs(p.y)))), n = 8;
+  const A = new Float64Array(n * n), rhs = new Float64Array(n);
+  spots.forEach((p, k) => {
+    const u = (k % cols) / (cols - 1), v = Math.floor(k / cols) / (rows - 1), x = p.x / size, y = p.y / size;
+    for (const [row, t] of [[[u, v, 1, 0, 0, 0, -u * x, -v * x], x], [[0, 0, 0, u, v, 1, -u * y, -v * y], y]]) {
+      for (let i = 0; i < n; i++) { rhs[i] += row[i] * t; for (let j = 0; j < n; j++) A[i * n + j] += row[i] * row[j]; }
+    }
+  });
+  for (let i = 0; i < n; i++) A[i * n + i] += 1e-9;
+  const h = solve(A, rhs, n);
+  if (!h) return null;
+  const e = .008; // 端の文字を切らないよう、少しだけ外側を取る
+  return [[-e, -e], [1 + e, -e], [1 + e, 1 + e], [-e, 1 + e]].map(([u, v]) => { const q = project(h, u, v); return { x: q.x * size, y: q.y * size }; });
+}
+
 /**
  * grid: 平らな紙の格子点の位置 (余白 margin 付きで切り出した画像の 0〜1)。
- * 反りがあれば { points: [[u, v, dv], ...], stretch } を返す。平らなら null。
+ * 反りがあれば { points: [[u, v, dv], ...], stretch, corners } を返す。平らなら null。
  * points は平らにした紙を横に等分した各列で、四隅を単位正方形とみた横位置 u と、縦の始点 v・長さ dv。
+ * corners があれば、もとの四隅が紙とずれていたので、代わりにこの四隅 (写真の 0〜1) を使う。
+ * force: 反りが小さい、または形に自信がないときも返す。
+ * fixed: 人が合わせた四隅なので、見つけ直さない。
  */
-export function bendFrom(grid, px, width, height, margin) {
+export function bendFrom(grid, px, width, height, margin, { force = false, fixed = false } = {}) {
+  const units = Array.from(grid.x, (x, k) => ({ x: x * (1 + 2 * margin) - margin, y: grid.y[k] * (1 + 2 * margin) - margin }));
+  let best = fitSheet(grid, units, px, width, height, margin), corners = null;
+  if (!fixed && (!best || best.misfit > DOUBT)) {
+    const H = unitToQuad(px), spots = units.map(p => project(H, p.x, p.y)), found = paperCorners(grid.cols, grid.rows, spots);
+    if (found && isValidQuad(found)) {
+      const back = unitToQuad(found), other = fitSheet(grid, spots.map(p => unproject(back, p)), found, width, height, margin);
+      if (other && other.misfit < (best?.misfit ?? 1) * .7) {
+        best = other;
+        corners = found.map(p => ({ x: +(p.x / width).toFixed(5), y: +(p.y / height).toFixed(5) }));
+      }
+    }
+  }
+  if (!best || (!force && (best.misfit > MAX_MISFIT || (best.sag < MIN_BEND && !corners)))) return null;
+  return { points: best.points, stretch: best.stretch, ...corners && { corners } };
+}
+
+function fitSheet(grid, units, px, width, height, margin) {
   const cam = pose(px, width, height);
   if (!cam) return null;
   const { aspect, x: cx, z: H } = cam, cy = clamp(cam.y, -4, 5);
@@ -53,7 +101,7 @@ export function bendFrom(grid, px, width, height, margin) {
   const eqs = [];                      // [列の番号, 係数, 右辺]
   for (let r = 0; r < grid.rows; r += 2) for (let c = 0; c < grid.cols; c += 2) {
     const k = r * grid.cols + c;
-    const X = (grid.x[k] * (1 + 2 * margin) - margin) * aspect, Y = grid.y[k] * (1 + 2 * margin) - margin;
+    const X = units[k].x * aspect, Y = units[k].y;
     const { i, b } = spline(X, lo, hi);
     eqs.push([[0, 1, 2, 3].flatMap(j => [i + j, N + i + j]).concat(2 * N),
       b.flatMap(v => [v * (Y - cy), v]).concat(1), Y - r / (grid.rows - 1)]);
@@ -107,8 +155,7 @@ export function bendFrom(grid, px, width, height, margin) {
   const top = flatY(0), tall = flatY(1) - top;
   const points = cols.map(({ X, zeta, e }) => [X / aspect, (top + e - zeta * cy) / (1 - zeta), tall / (1 - zeta)]);
   if (!points.every(q => q.every(Number.isFinite) && q[2] > .5 && q[2] < 2)) return null;
-  if (misfit > MAX_MISFIT || sag(points) < MIN_BEND) return null;
-  return { points: points.map(q => q.map(v => +v.toFixed(5))), stretch: +clamp(run[FINE] / tall / aspect, .8, 1.5).toFixed(4) };
+  return { misfit, sag: sag(points), points: points.map(q => q.map(v => +v.toFixed(5))), stretch: +clamp(run[FINE] / tall / aspect, .8, 1.5).toFixed(4) };
 }
 
 /** 平らな紙の横線が、写真ではどれだけたわんでいるか (高さに対する割合)。 */
