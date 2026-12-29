@@ -28,10 +28,19 @@ function paperMap(px, w, h) {
   }
   // 影は紙の色のまま暗くなるだけ。色味が違う升目や極端に暗い升目は写真や塗りつぶしとみなし、
   // そこだけ周囲の紙の明るさで補う (写真の色を白く飛ばさないため)。
+  // 影は少しずつ暗くなるが、黒い塗りは境目で急に暗くなる。明るい紙から少しずつの変化でたどれない暗い升目は、塗りとみなす。
   const paper = all.map(a => Math.max(40, quantile(a, .8))), known = new Uint8Array(cols * rows);
+  const light = new Float32Array(cols * rows), reach = [];
   for (let i = 0; i < known.length; i++) {
     const k = [0, 1, 2].map(ch => map[i * 3 + ch] / paper[ch]), top = Math.max(...k);
-    known[i] = top > .22 && (top - Math.min(...k)) / top < .2 ? 1 : 0;
+    light[i] = top > .22 && (top - Math.min(...k)) / top < .2 ? top : 0;
+    if (light[i] > .5) { known[i] = 1; reach.push(i); }
+  }
+  for (let i; (i = reach.pop()) !== undefined;) {
+    const c = i % cols;
+    for (const j of [c ? i - 1 : -1, c < cols - 1 ? i + 1 : -1, i - cols, i + cols]) {
+      if (light[j] > light[i] * .7 && !known[j]) { known[j] = 1; reach.push(j); }
+    }
   }
   // 写真の中で色が混ざり、たまたま紙の色に見えた細い部分を除く
   for (let n = 0; n < 2; n++) {
@@ -83,11 +92,114 @@ const curve = (lo, hi) => Uint8ClampedArray.from({ length: 512 }, (_, i) => {
   return 255 * (t * .55 + t * t * (3 - 2 * t) * .45);
 });
 
+const smooth = (lo, hi, v) => { const t = clamp((v - lo) / (hi - lo), 0, 1); return t * t * (3 - 2 * t); };
+
+/** 縦横それぞれ、前後 r 個の範囲の最大 (sign=1) か最小 (sign=-1)。 */
+function spread(src, cols, rows, r, sign) {
+  const pass = (from, len, lines, step, jump) => {
+    const out = new Float32Array(from.length), queue = new Int32Array(len);
+    for (let l = 0; l < lines; l++) {
+      const o = l * jump;
+      let head = 0, tail = 0;
+      for (let i = 0; i < len + r; i++) {
+        if (i < len) {
+          const v = from[o + i * step] * sign;
+          while (tail > head && from[o + queue[tail - 1] * step] * sign <= v) tail--;
+          queue[tail++] = i;
+        }
+        if (i >= r) {
+          while (queue[head] < i - 2 * r) head++;
+          out[o + (i - r) * step] = from[o + queue[head] * step];
+        }
+      }
+    }
+    return out;
+  };
+  return pass(pass(src, cols, rows, 1, cols), rows, cols, cols, 1);
+}
+
+/** ぼけて隣とくっついた細かい線を、明るさの差を広げて分ける。色味は変えない。 */
+function sharpen(px, w, h, amount) {
+  const r = Math.max(1, Math.round(Math.max(w, h) / 1300)), n = (2 * r + 1) ** 2;
+  const luma = (x, y) => { const i = (y * w + x) * 4; return px[i] * .3 + px[i + 1] * .59 + px[i + 2] * .11; };
+  // 縦に r 行分だけ、書き換える前の明るさを持っておく
+  const size = 2 * r + 1, rows = Array.from({ length: size }, () => new Float32Array(w)), sum = new Float32Array(w);
+  const read = y => { const row = rows[y % size]; for (let x = 0; x < w; x++) row[x] = luma(x, y); return row; };
+  const has = y => y >= 0 && y < h;
+  for (let y = 0; y < r && y < h; y++) read(y);
+  for (let y = 0; y < h; y++) {
+    if (has(y + r)) read(y + r);
+    sum.fill(0);
+    for (let k = -r; k <= r; k++) { const row = rows[clamp(y + k, 0, h - 1) % size]; for (let x = 0; x < w; x++) sum[x] += row[x]; }
+    const here = rows[y % size];
+    let s = 0;
+    for (let k = -r; k <= r; k++) s += sum[clamp(k, 0, w - 1)];
+    for (let x = 0, i = y * w * 4; x < w; x++, i += 4) {
+      const d = here[x] - s / n;
+      if (d > 6 || d < -6) { const v = (d > 0 ? d - 6 : d + 6) * amount; px[i] += v; px[i + 1] += v; px[i + 2] += v; }
+      s += sum[Math.min(w - 1, x + r + 1)] - sum[Math.max(0, x - r)];
+    }
+  }
+}
+
+// 線の濃さ (0〜1) の扱い: 近くでいちばん濃い線を GOAL まで引き上げ、FAINT 以下は消し、FULL 以上は真っ黒にする
+const FAINT = .02, FULL = .72, GOAL = .8;
+
+/**
+ * 細い線 (文字や罫線) だけを濃くする。
+ * 小さな文字はぼけて紙の色と混ざり、線が灰色になったり途切れたりして見える。そこで、線を埋めた「地」を
+ * 色ごとに見積もり、地との差を、その近くでいちばん濃い線が十分な濃さになるまで広げる。
+ * 広い塗りは地に含まれるので変わらない。色つきの文字は、濃くすると濁るのでほとんど変えない。
+ */
+function inkStrokes(px, w, h) {
+  const long = Math.max(w, h), b = Math.max(1, Math.round(long / 1000));
+  const cols = Math.ceil(w / b), rows = Math.ceil(h / b), N = cols * rows;
+  const ground = [0, 1, 2].map(() => new Float32Array(N)), low = [0, 1, 2].map(() => new Float32Array(N).fill(255));
+  for (let y = 0; y < h; y++) for (let x = 0, i = y * w * 4, row = (y / b | 0) * cols; x < w; x++, i += 4) {
+    const k = row + (x / b | 0);
+    for (let c = 0; c < 3; c++) {
+      const v = px[i + c];
+      if (v > ground[c][k]) ground[c][k] = v;
+      if (v < low[c][k]) low[c][k] = v;
+    }
+  }
+  const wide = Math.max(2, Math.round(long * .005 / b));     // これの 2 倍より細いものを線とみなす
+  for (let c = 0; c < 3; c++) ground[c] = spread(spread(ground[c], cols, rows, wide, 1), cols, rows, wide, -1);
+  // 近くでいちばん濃い線の濃さ (0〜1) を色ごとに
+  const near = Math.max(1, Math.round(long * .006 / b));
+  const depth = low.map((v, c) => spread(v.map((p, k) => (ground[c][k] - p) / 255), cols, rows, near, 1));
+  const gain = new Float32Array(N);
+  for (let k = 0; k < N; k++) {
+    const base = [ground[0][k], ground[1][k], ground[2][k]];
+    // 紙のざらつきや裏写りのような薄いもの、色つきの文字、写真の中は強めない
+    const d = [depth[0][k], depth[1][k], depth[2][k]], top = Math.max(...d);
+    const sure = smooth(.14, .26, top) * smooth(.65, .85, Math.min(...d) / top) * smooth(110, 180, Math.max(...base)) * smooth(90, 160, Math.min(...base));
+    gain[k] = sure && sure * clamp(GOAL / top, 1, 2.5);
+  }
+  const g = new Float32Array(4), maps = [...ground, gain];
+  for (let y = 0; y < h; y++) {
+    const gy = clamp((y + .5) / b - .5, 0, rows - 1), r0 = gy | 0, fy = gy - r0, a = r0 * cols, d = Math.min(rows - 1, r0 + 1) * cols;
+    for (let x = 0, i = y * w * 4; x < w; x++, i += 4) {
+      const k = (x / b | 0);
+      if (!gain[a + k] && !gain[d + k]) continue;
+      const gx = clamp((x + .5) / b - .5, 0, cols - 1), c0 = gx | 0, fx = gx - c0, c1 = Math.min(cols - 1, c0 + 1);
+      for (let m = 0; m < 4; m++) {
+        const v = maps[m];
+        g[m] = (v[a + c0] * (1 - fx) + v[a + c1] * fx) * (1 - fy) + (v[d + c0] * (1 - fx) + v[d + c1] * fx) * fy;
+      }
+      const s = Math.max(g[0] - px[i], g[1] - px[i + 1], g[2] - px[i + 2]) / 255;
+      if (!(s > .02) || !g[3]) continue;
+      const sure = Math.min(1, g[3]);
+      const t = smooth(FAINT, FULL, s * Math.max(1, g[3])), f = 1 + (Math.max(t / s, .9) - 1) * sure;
+      for (let c = 0; c < 3; c++) px[i + c] = g[c] - (g[c] - px[i + c]) * f;
+    }
+  }
+}
+
 /** RGBA をその場で書き換える。 */
 export function enhance(px, w, h, mode) {
   if (mode === 'photo') return px;
   const { map, cols, rows, cell } = paperMap(px, w, h);
-  const tone = mode === 'mono' ? curve(.3, .88) : curve(.06, .94);
   for (let y = 0; y < h; y++) {
     const gy = clamp((y + .5) / cell - .5, 0, rows - 1), r0 = Math.floor(gy), fy = gy - r0;
     const a = r0 * cols * 3, b = Math.min(rows - 1, r0 + 1) * cols * 3;
@@ -100,11 +212,15 @@ export function enhance(px, w, h, mode) {
         const slope = (right - left) / cell;
         let bg = left + (from - (c0 + .5) * cell) * slope;
         for (let i = (y * w + from) * 4 + ch, end = (y * w + to) * 4; i < end; i += 4, bg += slope) {
-          px[i] = tone[Math.min(511, px[i] * 255 / bg | 0)];
+          px[i] = px[i] * 255 / bg; // 255 を超えた分は配列が切り詰める
         }
       }
     }
   }
+  sharpen(px, w, h, .6);
+  inkStrokes(px, w, h);
+  const tone = mode === 'mono' ? curve(.3, .88) : curve(.06, .94);
+  for (let i = 0; i < px.length; i += 4) { px[i] = tone[px[i]]; px[i + 1] = tone[px[i + 1]]; px[i + 2] = tone[px[i + 2]]; }
   if (mode === 'mono') {
     for (let i = 0; i < px.length; i += 4) px[i] = px[i + 1] = px[i + 2] = px[i] * .3 + px[i + 1] * .59 + px[i + 2] * .11;
   }
